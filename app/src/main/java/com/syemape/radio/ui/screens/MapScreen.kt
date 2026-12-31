@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -54,6 +55,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import com.google.android.gms.maps.model.LatLng
+import com.google.maps.android.compose.MapType
 import com.syemape.radio.data.Backend
 import com.syemape.radio.data.DirectionsResult
 import com.syemape.radio.data.Fmt
@@ -140,7 +142,8 @@ private data class OperatorMapGroup(
 )
 
 @Composable
-fun MapScreen(topPadding: Dp, bottomPadding: Dp = 0.dp) {
+fun MapScreen(topPadding: Dp, bottomPadding: Dp, expanded: Boolean, onExpand: (Boolean) -> Unit) {
+    androidx.activity.compose.BackHandler(enabled = expanded) { onExpand(false) }
     var filter by remember { mutableIntStateOf(0) }
     var selectedId by remember { mutableStateOf<String?>(null) }
     val user = SessionManager.user
@@ -235,10 +238,11 @@ fun MapScreen(topPadding: Dp, bottomPadding: Dp = 0.dp) {
 
     Column(
         modifier = Modifier.fillMaxSize().background(MapeColors.Bg)
-            .padding(top = topPadding + 8.dp, bottom = bottomPadding + 78.dp),
+            .padding(top = if (expanded) topPadding else topPadding + 8.dp,
+                bottom = if (expanded) bottomPadding else bottomPadding + 78.dp),
     ) {
         // ---- Top fijo (no scrollea para que el mapa sea interactivo) ----
-        Column(
+        if (!expanded) Column(
             Modifier.padding(horizontal = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -309,17 +313,18 @@ fun MapScreen(topPadding: Dp, bottomPadding: Dp = 0.dp) {
             ) { filter = it }
         }
 
-        Spacer(Modifier.height(14.dp))
+        if (!expanded) Spacer(Modifier.height(14.dp))
 
         // ---- Mapa en vivo ----
         MapPreview(
-            people, units, selectedId, meId, routePoints,
+            people, units, selectedId, meId, routePoints, expanded,
+            onToggle = { selectedId = null; onExpand(!expanded) },
             onMarkerClick = { selectedId = it },
-            boxModifier = Modifier.fillMaxWidth().weight(0.72f).padding(horizontal = 24.dp),
+            boxModifier = if (expanded) Modifier.fillMaxSize() else Modifier.fillMaxWidth().weight(0.72f).padding(horizontal = 24.dp),
         )
 
         // Lista siempre visible para ubicar rápidamente a cualquier persona, sin buscador.
-        Column(
+        if (!expanded) Column(
             Modifier.fillMaxWidth().weight(0.28f).padding(horizontal = 24.dp, vertical = 8.dp)
                 .clip(RoundedCornerShape(20.dp)).background(MapeColors.Card)
                 .border(1.dp, MapeColors.Border, RoundedCornerShape(20.dp)),
@@ -530,17 +535,40 @@ private fun MapPreview(
     units: List<com.syemape.radio.data.UnitPosition>,
     selectedId: String?,
     meId: String?,
-    routePoints: List<LatLng>,
+    normalRoute: List<LatLng>,
+    expanded: Boolean,
+    onToggle: () -> Unit,
     onMarkerClick: (String) -> Unit,
     boxModifier: Modifier,
 ) {
     val cameraScope = rememberCoroutineScope()
     val context = LocalContext.current
     val density = androidx.compose.ui.platform.LocalDensity.current.density
-    var satellite by remember { mutableStateOf(true) }
+    var layer by remember { mutableStateOf(MapType.HYBRID) }
     var traffic by remember { mutableStateOf(true) }
     var mapLoaded by remember { mutableStateOf(false) }
     val located = people.filter { isValidCoordinate(it.lastLat, it.lastLng) }
+    var destination by remember(expanded) { mutableStateOf<LatLng?>(null) }
+    var originId by remember(destination) { mutableStateOf(meId) }
+    val estimates = remember(destination) { androidx.compose.runtime.mutableStateMapOf<String, Trip>() }
+    val origin = located.firstOrNull { it.id == originId }
+    val activeTrip = estimates[originId]
+    val routePoints = if (expanded) activeTrip?.points.orEmpty() else normalRoute
+    var retry by remember { mutableIntStateOf(0) }
+    LaunchedEffect(destination, origin?.id, retry) {
+        val end = destination ?: return@LaunchedEffect
+        val start = origin ?: return@LaunchedEffect
+        if (estimates[start.id] != null) return@LaunchedEffect
+        delay(300)
+        estimates[start.id] = calculateTrip(start, end)
+    }
+    fun selectOrigin(id: String) {
+        if (originId == id || estimates[id]?.points?.isEmpty() == true) {
+            estimates.remove(id)
+            retry++
+        }
+        originId = id
+    }
     var operatorGroups by remember { mutableStateOf<List<OperatorMapGroup>>(emptyList()) }
     LaunchedEffect(located) {
         // Until the map projection is ready, show each operator at its real GPS point.
@@ -600,10 +628,11 @@ private fun MapPreview(
     }
 
     // Al trazar una ruta: encuadra toda la ruta en la cámara.
-    LaunchedEffect(routePoints) {
+    LaunchedEffect(routePoints, destination) {
         if (routePoints.size >= 2) {
             val b = com.google.android.gms.maps.model.LatLngBounds.Builder()
             routePoints.forEach { b.include(it) }
+            destination?.let { b.include(it) }
             runCatching {
                 camera.animate(
                     com.google.android.gms.maps.CameraUpdateFactory.newLatLngBounds(b.build(), 120),
@@ -614,7 +643,7 @@ private fun MapPreview(
     }
 
     Box(
-        boxModifier.clip(RoundedCornerShape(28.dp)).background(Color(0xFFE7ECE9)),
+        boxModifier.clip(RoundedCornerShape(if (expanded) 0.dp else 28.dp)).background(Color(0xFFE7ECE9)),
     ) {
         com.google.maps.android.compose.GoogleMap(
             modifier = Modifier.fillMaxSize(),
@@ -622,12 +651,20 @@ private fun MapPreview(
             properties = com.google.maps.android.compose.MapProperties(
                 // Keep geographic tiles readable even when the rest of the app uses dark mode.
                 mapStyleOptions = null,
-                mapType = if (satellite) com.google.maps.android.compose.MapType.SATELLITE else com.google.maps.android.compose.MapType.NORMAL,
+                mapType = layer,
                 isTrafficEnabled = traffic,
             ),
             uiSettings = com.google.maps.android.compose.MapUiSettings(zoomControlsEnabled = false, mapToolbarEnabled = false),
             onMapLoaded = { mapLoaded = true },
+            contentPadding = PaddingValues(top = 54.dp, bottom = if (destination != null) 160.dp else 48.dp),
+            onMapClick = { if (expanded) destination = it },
+            onPOIClick = { if (expanded) destination = it.latLng },
         ) {
+            destination?.let { end ->
+                val pin = com.google.maps.android.compose.rememberMarkerState(position = end)
+                pin.position = end
+                com.google.maps.android.compose.Marker(state = pin, title = "Destino", zIndex = 10f)
+            }
             // Agrupa cuando están cercanos al alejar el zoom; al acercar, separa
             // suavemente sus avatares sin líneas que ensucien el mapa.
             com.google.maps.android.compose.MapEffect(located, camera.position.zoom, mapLoaded) { map ->
@@ -732,7 +769,12 @@ private fun MapPreview(
                         state = st,
                         title = p.nickname?.takeIf { it.isNotBlank() } ?: p.name ?: "Operador",
                         anchor = androidx.compose.ui.geometry.Offset(0.5f, 1f),
-                        onClick = { onMarkerClick(p.id); true },
+                        onClick = {
+                            if (!expanded) onMarkerClick(p.id)
+                            else if (destination != null) selectOrigin(p.id)
+                            else destination = pin.displayPosition
+                            true
+                        },
                     ) {
                         OperatorMarker(p, selected = p.id == selectedId, isMe = p.id == meId, photo = markerPhotos[p.id])
                     }
@@ -772,13 +814,59 @@ private fun MapPreview(
                 },
             contentAlignment = Alignment.Center,
         ) { Icon(MapeIcons.Locate, null, tint = MapeColors.Text, modifier = Modifier.size(20.dp)) }
-        Row(
-            Modifier.align(Alignment.BottomStart).padding(10.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            MapLayerChip("Satélite", satellite) { satellite = !satellite }
-            MapLayerChip("Tráfico", traffic) { traffic = !traffic }
+        Row(Modifier.align(Alignment.TopStart).padding(12.dp)) {
+            MapLayerChip(if (expanded) "Reducir" else "Expandir", expanded, onToggle)
         }
+        Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                MapLayerChip("Satélite", layer == MapType.HYBRID) { layer = if (layer == MapType.HYBRID) MapType.NORMAL else MapType.HYBRID }
+                MapLayerChip("Relieve", layer == MapType.TERRAIN) { layer = if (layer == MapType.TERRAIN) MapType.NORMAL else MapType.TERRAIN }
+                MapLayerChip("Tráfico", traffic) { traffic = !traffic }
+            }
+            if (expanded) Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(MapeColors.Card).padding(10.dp)) {
+                val end = destination
+                if (end == null) {
+                    Text("Toca el mapa para marcar un destino", color = MapeColors.Text, fontFamily = Outfit)
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(activeTrip?.address ?: "Destino · %.5f, %.5f".format(end.latitude, end.longitude),
+                            Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, color = MapeColors.Text, fontFamily = Outfit)
+                        MapLayerChip("Quitar", false) { destination = null }
+                    }
+                    Text(when {
+                        origin == null -> "Sin GPS · Elige a alguien con ubicación"
+                        activeTrip == null -> "Calculando ruta en auto…"
+                        else -> "${activeTrip.label} · ${activeTrip.time} · Toca para actualizar"
+                    }, color = MapeColors.TextMuted, fontSize = 12.sp, fontFamily = Outfit)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), contentPadding = PaddingValues(top = 6.dp)) {
+                        items(located.sortedByDescending { it.id == meId }, key = { it.id }) { person ->
+                            val name = if (person.id == meId) "Yo" else person.nickname?.takeIf { it.isNotBlank() } ?: person.name.orEmpty()
+                            val result = estimates[person.id]?.label ?: "Calcular"
+                            MapLayerChip("$name · $result", person.id == originId) { selectOrigin(person.id) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private data class Trip(val label: String, val time: String, val points: List<LatLng> = emptyList(), val address: String? = null)
+
+private suspend fun calculateTrip(person: LivePerson, end: LatLng): Trip {
+    val time = Fmt.dateTime(person.lastPositionAt).let { if (it.isBlank()) "Última posición" else "GPS $it" }
+    return try {
+        val route = Backend.api.directions(person.lastLat!!, person.lastLng!!, end.latitude, end.longitude)
+        val points = decodePolyline(route.overviewPolyline.orEmpty())
+        val meters = route.distanceMeters
+        if (!route.ok || meters == null || route.durationText.isNullOrBlank() || points.size < 2) Trip("Sin ruta", time)
+        else Trip("%.2f km · %s".format(meters / 1000.0, route.durationText), time, points, route.endAddress)
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: retrofit2.HttpException) {
+        Trip(if (e.code() == 400) "Sin ruta" else "Ruta no disponible", time)
+    } catch (_: java.io.IOException) {
+        Trip("Sin conexión", time)
     }
 }
 

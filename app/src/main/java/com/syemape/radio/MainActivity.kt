@@ -294,8 +294,9 @@ private fun AppRoot(onDarkModeChanged: (Boolean) -> Unit) {
                     onBack = { openChat = null },
                 )
             } else {
+                var expandedMap by remember(tab) { mutableStateOf(false) }
                 when (tab) {
-                    Tab.Mapa -> MapScreen(topInset, bottomInset)
+                    Tab.Mapa -> MapScreen(topInset, bottomInset, expandedMap) { expandedMap = it }
                     Tab.Radio -> RadioScreen(
                         topInset,
                         bottomInset,
@@ -340,7 +341,7 @@ private fun AppRoot(onDarkModeChanged: (Boolean) -> Unit) {
                         onOpen = { route -> if (route != "help" && route != "logout") openSub = route },
                     )
                 }
-                BottomNav(
+                if (!expandedMap) BottomNav(
                     active = tab,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
